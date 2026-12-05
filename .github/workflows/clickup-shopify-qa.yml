@@ -1,0 +1,151 @@
+name: ClickUp Shopify Cloud QA Agent
+
+on:
+  workflow_dispatch:
+    inputs:
+      clickup_task_id:
+        description: 'ClickUp Task ID (e.g. 869abc123)'
+        required: true
+        type: string
+      issue_summary:
+        description: 'Summary of the Shopify Liquid / JSON-LD defect'
+        required: false
+        default: 'Multi-variant price, SKU, and availability mismatch in Dawn product JSON-LD'
+        type: string
+  repository_dispatch:
+    types: [clickup_task_updated]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: shopify-qa-${{ inputs.clickup_task_id || github.event.client_payload.clickup_task_id || github.event.client_payload.task_id || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  cloud-qa-and-pr:
+    name: Autonomous Liquid Patch & Schema QA Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout Shopify Theme Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20 (Zero-Dependency Runtime)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve ClickUp Trigger Context
+        id: context
+        env:
+          DISPATCH_TASK_ID: ${{ inputs.clickup_task_id }}
+          PAYLOAD_TASK_ID: ${{ github.event.client_payload.clickup_task_id || github.event.client_payload.task_id }}
+          DISPATCH_SUMMARY: ${{ inputs.issue_summary }}
+          PAYLOAD_SUMMARY: ${{ github.event.client_payload.issue_summary || github.event.client_payload.name }}
+        run: |
+          RAW_TASK_ID="${DISPATCH_TASK_ID:-$PAYLOAD_TASK_ID}"
+          if [ -z "$RAW_TASK_ID" ]; then
+            echo "::error::Missing clickup_task_id in workflow_dispatch inputs or repository_dispatch client_payload."
+            exit 1
+          fi
+
+          SAFE_TASK_ID="$(printf '%s' "$RAW_TASK_ID" | tr -cd 'a-zA-Z0-9_-')"
+          if [ -z "$SAFE_TASK_ID" ]; then
+            echo "::error::Sanitized clickup_task_id is empty."
+            exit 1
+          fi
+
+          SUMMARY="${DISPATCH_SUMMARY:-$PAYLOAD_SUMMARY}"
+          if [ -z "$SUMMARY" ]; then
+            SUMMARY="Multi-variant price, SKU, and availability mismatch in Dawn product JSON-LD"
+          fi
+
+          BASE_BRANCH="${GITHUB_REF_NAME:-main}"
+          BRANCH_NAME="fix/clickup-${SAFE_TASK_ID}"
+
+          {
+            echo "clickup_task_id=${RAW_TASK_ID}"
+            echo "safe_task_id=${SAFE_TASK_ID}"
+            echo "issue_summary=${SUMMARY}"
+            echo "branch_name=${BRANCH_NAME}"
+            echo "base_branch=${BASE_BRANCH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run Cloud QA Agent (Generate Patch & Report)
+        id: agent
+        env:
+          CLICKUP_TASK_ID: ${{ steps.context.outputs.clickup_task_id }}
+          ISSUE_SUMMARY: ${{ steps.context.outputs.issue_summary }}
+          CLICKUP_API_TOKEN: ${{ secrets.CLICKUP_API_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          node scripts/cloud-qa-agent.mjs
+
+      - name: Enforce Automated Schema QA Gate (Blocks PR on Exit 1)
+        id: qa_gate
+        run: |
+          node scripts/verify-schema.mjs
+
+      - name: Create Fix Branch & Open GitHub Pull Request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH_NAME: ${{ steps.context.outputs.branch_name }}
+          BASE_BRANCH: ${{ steps.context.outputs.base_branch }}
+          TASK_ID: ${{ steps.context.outputs.clickup_task_id }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B "$BRANCH_NAME"
+          git add snippets/product-structured-data.liquid
+
+          if git diff --cached --quiet; then
+            echo "::notice::snippets/product-structured-data.liquid already matches verified state; skipping PR creation."
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git commit -m "fix(seo): variant-aware Product JSON-LD for ClickUp #${TASK_ID}"
+          git push --force-with-lease origin "$BRANCH_NAME"
+
+          EXISTING_PR_URL="$(gh pr list --head "$BRANCH_NAME" --base "$BASE_BRANCH" --state open --json url --jq '.[0].url // empty')"
+          if [ -n "$EXISTING_PR_URL" ]; then
+            gh pr edit "$EXISTING_PR_URL" --body-file reports/pr-body.md
+            PR_URL="$EXISTING_PR_URL"
+          else
+            PR_URL="$(gh pr create \
+              --base "$BASE_BRANCH" \
+              --head "$BRANCH_NAME" \
+              --title "fix(seo): resolve ClickUp #${TASK_ID} multi-variant Product JSON-LD" \
+              --body-file reports/pr-body.md)"
+          fi
+
+          echo "Opened/Updated Pull Request: ${PR_URL}"
+          echo "pr_url=${PR_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Post QA PASS Summary & PR Link to ClickUp Task
+        if: success() && steps.pr.outputs.pr_url != ''
+        env:
+          CLICKUP_API_TOKEN: ${{ secrets.CLICKUP_API_TOKEN }}
+          CLICKUP_TASK_ID: ${{ steps.context.outputs.clickup_task_id }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: |
+          if [ -z "$CLICKUP_API_TOKEN" ]; then
+            echo "::notice::CLICKUP_API_TOKEN secret is not configured; skipping ClickUp comment callback."
+            exit 0
+          fi
+          node scripts/cloud-qa-agent.mjs --post-comment --pr-url "$PR_URL"
+
+      - name: Upload QA Verification Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shopify-qa-report-${{ steps.context.outputs.safe_task_id || github.run_id }}
+          path: reports/qa-report.json
+          if-no-files-found: ignore

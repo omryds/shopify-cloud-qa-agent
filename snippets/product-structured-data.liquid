@@ -1,0 +1,33 @@
+﻿{%- comment -%}
+  Shopify Dawn Theme â€” Product Structured Data (JSON-LD)
+  Renders Schema.org Product markup for search engines and Google Merchant Center.
+  Usage: {% render 'product-structured-data', product: product %}
+{%- endcomment -%}
+{%- liquid
+  assign featured_media = product.featured_media
+-%}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org/",
+  "@type": "Product",
+  "name": {{ product.title | json }},
+  "description": {{ product.description | strip_html | json }},
+  "brand": {
+    "@type": "Brand",
+    "name": {{ product.vendor | json }}
+  },
+  {%- if featured_media -%}
+  "image": [
+    {{ featured_media | image_url: width: 1200 | prepend: 'https:' | json }}
+  ],
+  {%- endif -%}
+  "sku": {{ product.variants.first.sku | json }},
+  "offers": {
+    "@type": "Offer",
+    "price": "{{ product.price | divided_by: 100 }}",
+    "priceCurrency": {{ cart.currency.iso_code | json }},
+    "availability": "https://schema.org/InStock",
+    "url": {{ request.origin | append: product.url | json }}
+  }
+}
+</script>

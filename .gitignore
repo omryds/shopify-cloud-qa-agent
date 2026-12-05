@@ -1,0 +1,14 @@
+# Environment & Secrets (never commit credentials)
+.env
+.env.*
+!.env.example
+
+# Local QA runtime artifacts & dry-run staging
+reports/
+.qa-tmp/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
